@@ -1,0 +1,72 @@
+
+# =========================
+# Python / Django Backend
+# =========================
+
+# Virtual environments
+env/
+venv/
+.venv/
+ENV/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Django generated files
+*.log
+local_settings.py
+db.sqlite3
+db.sqlite3-journal
+media/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python packaging
+*.egg-info/
+build/
+dist/
+
+# Coverage and testing
+.coverage
+htmlcov/
+.pytest_cache/
+.tox/
+
+# =========================
+# Next.js Frontend
+# =========================
+
+# Dependencies
+node_modules/
+
+# Next.js build output
+.next/
+out/
+build/
+
+# Environment variables
+!.env.example
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# TypeScript
+*.tsbuildinfo
+next-env.d.ts
+
+# =========================
+# IDE and OS
+# =========================
+
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+

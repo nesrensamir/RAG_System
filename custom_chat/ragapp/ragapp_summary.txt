@@ -1,0 +1,788 @@
+=== DIRECTORY TREE ===
+./
+    __init__.py
+    admin.py
+    apps.py
+    models.py
+    print_project.py
+    serializers.py
+    services.py
+    tests.py
+    urls.py
+    views.py
+    migrations/
+        0001_initial.py
+        0002_alter_document_status.py
+        __init__.py
+
+--- PATH:apps.py ---
+from django.apps import AppConfig
+class RagappConfig(AppConfig):
+    default_auto_field = 'django.db.models.BigAutoField'
+    name = 'ragapp'
+
+--- PATH:print_project.py ---
+from __future__ import annotations
+import argparse
+import gzip
+import logging
+import os
+import re
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable, List, Set
+LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(message)s"
+logging.basicConfig(format=LOG_FORMAT, level=logging.WARNING)
+logger = logging.getLogger("print_project")
+@dataclass(slots=True)
+class SummaryConfig:
+    root: Path
+    out_path: Path
+    log_level: str = "WARNING"
+    skip_dirs: Set[str] = field(
+        default_factory=lambda: {
+            ".git", ".hg", ".svn", ".idea", ".vscode", ".ruff_cache", "logs", "assets", "coverage", ".nyc_output",
+            ".mypy_cache", ".pytest_cache", ".tox", ".coverage", ".cargo", "storybook-static", "__snapshots__",
+            ".venv", "venv", "__pycache__", "node_modules", "dist", "build", ".next",
+            "target", "inline_js", "inline_css", "static", "css", "cooler_jazzmin", "inlines",
+            ".github", ".circleci", ".gitlab", ".azure-pipelines",
+            "_build", "docs", "documentation", "coverage_html", "test-results", "playwright-report", "tests"
+        }
+    )
+    skip_exts: Set[str] = field(
+        default_factory=lambda: {
+            ".db", ".pkl", ".pickle", ".sqlite", ".parquet", ".txt", ".gitignore", ".test.js", ".test.ts", ".spec.js",
+            ".zip", ".tar", ".tar.gz", ".tgz", ".bz2", ".xz", ".7z", ".db-journal",
+            ".dll", ".so", ".dylib", ".bin", ".map", ".mdx",
+            ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico",
+            ".mp4", ".mov", ".mkv", ".mp3", ".wav", ".flac", ".ogg",
+            ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx",
+            ".pyc", ".pyo", ".pyd",
+            ".csv", ".tsv", ".log",
+            ".lock", ".log.html",
+            ".swp", ".swo", ".tmp", "common_issues", ".md", ".txt"
+        }
+    )
+    skip_filenames: Set[str] = field(
+        default_factory=lambda: {
+            "README", "README.md", "CHANGELOG", "LICENSE", "COPYING",
+            "yarn.lock",
+            "package-lock.json", "pnpm-lock.yaml", "Pipfile.lock",
+            "poetry.lock", "seed_backend.py", ".gitignore", "print.css",
+        }
+    )
+    include_dirs: Set[str] = field(default_factory=set)
+    include_exts: Set[str] = field(default_factory=set)
+    include_filenames: Set[str] = field(
+        default_factory=lambda: {"manifest.json", "manifest.webmanifest"}
+    )
+    max_bytes: int = 2_000_000
+    gzip_output: bool = False
+RE_MULTI_WS = re.compile(r"\s+")
+RE_TRIPLE_QUOTE = re.compile(r'(|\'\'\'[\s\S]*?\'\'\')', re.DOTALL)
+RE_HTML_COMMENT = re.compile(r"<!--[\s\S]*?-->", re.DOTALL)
+RE_CSS_COMMENT = re.compile(r"/\*[\s\S]*?\*/", re.DOTALL)
+def minify_python(src: str) -> str:
+    src = RE_TRIPLE_QUOTE.sub("", src)
+    out: List[str] = []
+    for line in src.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        newline, i = "", 0
+        in_sq = in_dq = False
+        while i < len(line):
+            ch, nxt = line[i], line[i + 1 : i + 2]
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "#" and not in_sq and not in_dq:
+                break
+            newline += ch
+            i += 1
+        if newline.strip():
+            out.append(newline.rstrip())
+    return "\n".join(out)
+def minify_html(src: str) -> str:
+    src = RE_HTML_COMMENT.sub("", src)
+    src = re.sub(r">\s+<", "><", src)
+    return RE_MULTI_WS.sub(" ", src).strip()
+def minify_css(src: str) -> str:
+    src = RE_CSS_COMMENT.sub("", src)
+    src = RE_MULTI_WS.sub(" ", src)
+    return re.sub(r"\s*([{}:;,])\s*", r"\1", src).strip()
+def _minify_js_like(src: str) -> str:
+    out, i, n = [], 0, len(src)
+    in_sq = in_dq = in_bt = in_sc = in_mc = False
+    while i < n:
+        ch, nxt = src[i], src[i + 1 : i + 2]
+        if not (in_sq or in_dq or in_bt):
+            if not in_sc and not in_mc and ch == "/" and nxt == "/":
+                in_sc, i = True, i + 2
+                continue
+            if not in_sc and not in_mc and ch == "/" and nxt == "*":
+                in_mc, i = True, i + 2
+                continue
+            if in_sc and ch == "\n":
+                in_sc = False
+            if in_mc and ch == "*" and nxt == "/":
+                in_mc, i = False, i + 2
+                continue
+            if in_sc or in_mc:
+                i += 1
+                continue
+        if ch == "'" and not (in_dq or in_bt):
+            in_sq = not in_sq
+        elif ch == '"' and not (in_sq or in_bt):
+            in_dq = not in_dq
+        elif ch == "`" and not (in_sq or in_dq):
+            in_bt = not in_bt
+        out.append(ch)
+        i += 1
+    joined = "".join(out)
+    joined = RE_MULTI_WS.sub(" ", joined)
+    return re.sub(r"\s*([{}();,:<>+\-*/=&|^%!])\s*", r"\1", joined).strip()
+MINIFIERS: dict[str, Callable[[str], str]] = {
+    ".py": minify_python,
+    ".html": minify_html,
+    ".htm": minify_html,
+    ".jinja": minify_html,
+    ".djhtml": minify_html,
+    ".css": minify_css,
+    ".scss": minify_css,
+    ".js": _minify_js_like,
+    ".jsx": _minify_js_like,
+    ".ts": _minify_js_like,
+    ".tsx": _minify_js_like,
+}
+def minify_generic(src: str) -> str:
+    return " ".join(ln.strip() for ln in src.splitlines() if ln.strip())
+def minify(path: Path, text: str) -> str:
+    return MINIFIERS.get(path.suffix.lower(), minify_generic)(text)
+def should_skip(path: Path, cfg: SummaryConfig) -> bool:
+    suffix = path.suffix.lower()
+    if (
+        path.name in cfg.include_filenames
+        or suffix in cfg.include_exts
+        or any(part in cfg.include_dirs for part in path.parts)
+    ):
+        try:
+            return path.stat().st_size > cfg.max_bytes
+        except OSError:
+            return True
+    if any(part in cfg.skip_dirs for part in path.parts):
+        return True
+    if path.name in cfg.skip_filenames:
+        return True
+    if suffix in cfg.skip_exts:
+        return True
+    try:
+        return path.stat().st_size > cfg.max_bytes
+    except OSError:
+        return True
+def iter_files(root: Path, cfg: SummaryConfig) -> List[Path]:
+    collected: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames
+            if (d not in cfg.skip_dirs) or (d in cfg.include_dirs)
+        ]
+        for fname in filenames:
+            relative = Path(dirpath) / fname
+            relative = relative.relative_to(root)
+            full = root / relative
+            if full.is_file() and not should_skip(full, cfg):
+                collected.append(relative)
+    return collected
+def build_tree(root: Path, cfg: SummaryConfig) -> List[str]:
+    lines: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames
+            if (d not in cfg.skip_dirs) or (d in cfg.include_dirs)
+        ]
+        depth = len(Path(dirpath).relative_to(root).parts)
+        indent = " " * (depth * 4)
+        dirname = Path(dirpath).name if dirpath != str(root) else "."
+        show_dir = any(
+            not should_skip(Path(dirpath) / f, cfg) for f in filenames
+        ) or dirnames
+        if show_dir:
+            lines.append(f"{indent}{dirname}/")
+        for fname in sorted(filenames):
+            fp = Path(dirpath) / fname
+            if not should_skip(fp, cfg):
+                lines.append(f"{indent}    {fname}")
+    return lines
+def read_and_minify(root: Path, rel_fp: Path, cfg: SummaryConfig) -> str | None:
+    full = root / rel_fp
+    try:
+        text = full.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, PermissionError, OSError) as exc:
+        logger.debug("Unreadable file %s: %s", rel_fp, exc)
+        return None
+    try:
+        return minify(rel_fp, text)
+    except Exception as exc:
+        logger.warning("Minifier error for %s: %s", rel_fp, exc)
+        return None
+def generate_summary(cfg: SummaryConfig) -> str:
+    start_time = time.perf_counter()
+    logger.info("[1/3] Building directory tree …")
+    tree_lines = build_tree(cfg.root, cfg)
+    lines: List[str] = ["=== DIRECTORY TREE ===", *tree_lines]
+    logger.info("[2/3] Scanning candidate files …")
+    paths = iter_files(cfg.root, cfg)
+    if not paths:
+        logger.warning("No files matched the criteria under %s", cfg.root)
+    max_workers = min(32, max(1, len(paths)))
+    logger.info("Using %d worker(s) for %d file(s)", max_workers, len(paths))
+    logger.info("[3/3] Reading and minifying …")
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_to_path = {pool.submit(read_and_minify, cfg.root, p, cfg): p for p in paths}
+        for fut in as_completed(future_to_path):
+            rel_fp = future_to_path[fut]
+            minified = fut.result()
+            if minified:
+                lines.append(f"\n--- PATH:{rel_fp} ---")
+                lines.append(minified)
+    elapsed = time.perf_counter() - start_time
+    logger.info("Finished summary in %.2fs", elapsed)
+    return "\n".join(lines) + "\n"
+def write_summary(text: str, cfg: SummaryConfig) -> None:
+    if cfg.gzip_output:
+        out_path = cfg.out_path.with_suffix(cfg.out_path.suffix + ".gz")
+        with gzip.open(out_path, "wt", encoding="utf-8") as fh:
+            fh.write(text)
+    else:
+        out_path = cfg.out_path
+        out_path.write_text(text, encoding="utf-8")
+    logger.info("Summary written to %s (%.1f kB)", out_path, len(text) / 1024)
+def parse_args(argv: list[str]) -> SummaryConfig:
+    parser = argparse.ArgumentParser(description="Generate token-minimal project summary.")
+    parser.add_argument("--root", default=".", help="Project root directory (default: .)")
+    parser.add_argument("--subdir", default=None, help="Optional subdirectory under root to summarize")
+    parser.add_argument("--out", default=None, help="Output file (default: <root>_summary.txt)")
+    parser.add_argument("--log-level", default="WARNING", help="Logging level (DEBUG, INFO …)")
+    parser.add_argument("--skip-dirs", nargs="*", default=[], help="Extra dirs to skip")
+    parser.add_argument("--skip-exts", nargs="*", default=[], help="Extra extensions to skip")
+    parser.add_argument("--include-dirs", nargs="*", default=[], help="Dirs to force-include (override skip_dirs)")
+    parser.add_argument("--include-exts", nargs="*", default=[], help="Extensions to force-include (e.g. json)")
+    parser.add_argument("--include-files", nargs="*", default=[], help="Filenames to force-include (exact name)")
+    parser.add_argument("--max-bytes", type=int, default=2_000_000, help="Skip files larger than N bytes (default: 2 MB)")
+    parser.add_argument("--gzip", action="store_true", help="Gzip the output file")
+    args = parser.parse_args(argv)
+    root = Path(args.root).resolve()
+    if args.subdir:
+        root = root / args.subdir
+    if not root.exists():
+        parser.error(f"Target directory {root} does not exist")
+    out_path = Path(args.out) if args.out else Path(f"{root.name}_summary.txt")
+    cfg = SummaryConfig(root=root, out_path=out_path, gzip_output=args.gzip)
+    cfg.log_level = args.log_level.upper()
+    logging.getLogger().setLevel(cfg.log_level)
+    cfg.skip_dirs |= set(args.skip_dirs)
+    cfg.skip_exts |= {e.lower() if e.startswith(".") else f".{e.lower()}" for e in args.skip_exts}
+    cfg.include_dirs |= set(args.include_dirs)
+    cfg.include_exts |= {e.lower() if e.startswith(".") else f".{e.lower()}" for e in args.include_exts}
+    cfg.include_filenames |= set(args.include_files)
+    cfg.max_bytes = args.max_bytes
+    return cfg
+def main(argv: list[str] | None = None) -> None:
+    cfg = parse_args(argv or sys.argv[1:])
+    summary = generate_summary(cfg)
+    write_summary(summary, cfg)
+if __name__ == "__main__":
+    main()
+
+--- PATH:admin.py ---
+from django.contrib import admin
+from .models import Document
+@admin.register(Document)
+class DocumentAdmin(admin.ModelAdmin):
+    list_display = ("id", "client_id", "title", "status", "chunk_count", "created_at")
+    list_filter = ("status", "created_at")
+    search_fields = ("client_id", "title")
+    readonly_fields = ("chunk_count", "error_message", "created_at")
+
+--- PATH:services.py ---
+import logging
+import re
+import uuid
+from typing import Any, Dict, List
+import chromadb
+import requests
+from django.conf import settings
+from pypdf import PdfReader
+logger = logging.getLogger(__name__)
+CHROMA_CLIENT = chromadb.PersistentClient(path=str(settings.CHROMA_DIR))
+ARABIC_DIACRITICS_RE = re.compile(r"[\u0617-\u061A\u064B-\u0652\u0670\u06D6-\u06ED]")
+ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[\.\!\?\n؟؛])\s+")
+def get_collection():
+    return CHROMA_CLIENT.get_or_create_collection(
+        name="pdf_chunks",
+        metadata={"hnsw:space": "cosine"},
+    )
+def normalize_text(text: str) -> str:
+    if not text:
+        return ""
+    text = text.replace("\x00", " ")
+    text = text.replace("\ufeff", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+def normalize_for_search(text: str) -> str:
+    text = normalize_text(text)
+    if not text:
+        return ""
+    text = ARABIC_DIACRITICS_RE.sub("", text)
+    text = text.replace("ـ", "")
+    text = re.sub(r"[أإآٱ]", "ا", text)
+    text = text.replace("ى", "ي")
+    text = text.replace("ؤ", "و")
+    text = text.replace("ئ", "ي")
+    text = re.sub(r"\s*([،؛:,.!?؟])\s*", r" \1 ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+def detect_language(text: str) -> str:
+    return "arabic" if ARABIC_RE.search(text or "") else "english"
+def extract_pdf_pages(pdf_path: str):
+    reader = PdfReader(pdf_path)
+    pages = []
+    for i, page in enumerate(reader.pages, start=1):
+        try:
+            text = page.extract_text() or ""
+        except Exception as exc:
+            logger.warning("Failed reading page %s: %s", i, exc)
+            text = ""
+        text = normalize_text(text)
+        if text:
+            pages.append((i, text))
+    return pages
+def chunk_text(text: str, chunk_size: int = None, overlap: int = None) -> List[str]:
+    chunk_size = chunk_size or getattr(settings, "RAG_CHUNK_SIZE", 700)
+    overlap = overlap or getattr(settings, "RAG_CHUNK_OVERLAP", 120)
+    text = normalize_text(text)
+    if not text:
+        return []
+    if len(text) <= chunk_size:
+        return [text]
+    sentences = [s.strip() for s in SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    if not sentences:
+        sentences = [text]
+    chunks = []
+    current = ""
+    for sentence in sentences:
+        if not current:
+            current = sentence
+            continue
+        candidate = f"{current} {sentence}".strip()
+        if len(candidate) <= chunk_size:
+            current = candidate
+        else:
+            chunks.append(current)
+            if overlap > 0 and len(current) > overlap:
+                current = f"{current[-overlap:]} {sentence}".strip()
+            else:
+                current = sentence
+            if len(current) > chunk_size:
+                start = 0
+                while start < len(current):
+                    part = current[start:start + chunk_size].strip()
+                    if part:
+                        chunks.append(part)
+                    start += max(1, chunk_size - overlap)
+                current = ""
+    if current:
+        chunks.append(current)
+    cleaned = []
+    seen = set()
+    for chunk in chunks:
+        chunk = normalize_text(chunk)
+        if len(chunk) < 30:
+            continue
+        if chunk in seen:
+            continue
+        seen.add(chunk)
+        cleaned.append(chunk)
+    return cleaned
+def ollama_embed(texts):
+    if isinstance(texts, str):
+        texts = [texts]
+    texts = [t for t in texts if normalize_text(t)]
+    if not texts:
+        return []
+    all_embeddings = []
+    batch_size = getattr(settings, "OLLAMA_EMBED_BATCH_SIZE", 32)
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i:i + batch_size]
+        response = requests.post(
+            f"{settings.OLLAMA_BASE_URL}/api/embed",
+            json={
+                "model": settings.OLLAMA_EMBED_MODEL,
+                "input": batch,
+            },
+            timeout=180,
+        )
+        response.raise_for_status()
+        data = response.json()
+        embeddings = data.get("embeddings", [])
+        if len(embeddings) != len(batch):
+            raise ValueError("Embedding response size mismatch from Ollama.")
+        all_embeddings.extend(embeddings)
+    return all_embeddings
+def ollama_generate(prompt: str) -> str:
+    response = requests.post(
+        f"{settings.OLLAMA_BASE_URL}/api/generate",
+        json={
+            "model": settings.OLLAMA_CHAT_MODEL,
+            "prompt": prompt,
+            "stream": False,
+            "options": {
+                "temperature": getattr(settings, "OLLAMA_TEMPERATURE", 0.1),
+            },
+        },
+        timeout=300,
+    )
+    response.raise_for_status()
+    data = response.json()
+    return data.get("response", "").strip()
+def delete_document_chunks(document_id: int):
+    try:
+        collection = get_collection()
+        collection.delete(where={"document_id": int(document_id)})
+    except Exception as exc:
+        logger.warning("Could not delete old chunks for document %s: %s", document_id, exc)
+def ingest_document(document):
+    pages = extract_pdf_pages(document.file.path)
+    if not pages:
+        raise ValueError("No readable text found inside PDF.")
+    delete_document_chunks(document.id)
+    all_chunks = []
+    embed_texts = []
+    metadatas = []
+    ids = []
+    for page_number, page_text in pages:
+        page_chunks = chunk_text(page_text)
+        for idx, chunk in enumerate(page_chunks):
+            all_chunks.append(chunk)
+            embed_texts.append(normalize_for_search(chunk))
+            metadatas.append(
+                {
+                    "client_id": str(document.client_id),
+                    "document_id": int(document.id),
+                    "title": document.title,
+                    "page": int(page_number),
+                    "chunk_index": int(idx),
+                }
+            )
+            ids.append(
+                f"doc-{document.id}-page-{page_number}-chunk-{idx}-{uuid.uuid4().hex[:8]}"
+            )
+    if not all_chunks:
+        raise ValueError("Could not create chunks from PDF.")
+    embeddings = ollama_embed(embed_texts)
+    if not embeddings:
+        raise ValueError("Failed to create embeddings for document chunks.")
+    collection = get_collection()
+    collection.add(
+        ids=ids,
+        documents=all_chunks,
+        embeddings=embeddings,
+        metadatas=metadatas,
+    )
+    document.status = "ready"
+    document.chunk_count = len(all_chunks)
+    document.error_message = ""
+    document.save(update_fields=["status", "chunk_count", "error_message"])
+def index_document(document):
+    document.status = "processing"
+    document.error_message = ""
+    document.chunk_count = 0
+    document.save(update_fields=["status", "error_message", "chunk_count"])
+    try:
+        ingest_document(document)
+    except Exception as exc:
+        document.status = "failed"
+        document.error_message = str(exc)
+        document.save(update_fields=["status", "error_message"])
+        raise
+def search_relevant_chunks(client_id: str, question: str) -> List[Dict[str, Any]]:
+    question = normalize_text(question)
+    if not question:
+        return []
+    collection = get_collection()
+    question_embedding = ollama_embed([normalize_for_search(question)])[0]
+    top_k = getattr(settings, "TOP_K_RESULTS", 8)
+    max_context = getattr(settings, "MAX_CONTEXT_CHUNKS", 4)
+    threshold = getattr(settings, "RAG_DISTANCE_THRESHOLD", 0.85)
+    results = collection.query(
+        query_embeddings=[question_embedding],
+        n_results=top_k,
+        where={"client_id": str(client_id)},
+        include=["documents", "metadatas", "distances"],
+    )
+    docs = results.get("documents", [[]])[0]
+    metas = results.get("metadatas", [[]])[0]
+    distances = results.get("distances", [[]])[0]
+    matched = []
+    seen = set()
+    for doc, meta, dist in zip(docs, metas, distances):
+        if not doc or not meta:
+            continue
+        if dist is None or dist > threshold:
+            continue
+        dedupe_key = (
+            meta.get("document_id"),
+            meta.get("page"),
+            normalize_text(doc)[:200],
+        )
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        matched.append(
+            {
+                "text": normalize_text(doc),
+                "metadata": meta,
+                "distance": float(dist),
+            }
+        )
+    matched.sort(key=lambda x: x["distance"])
+    return matched[:max_context]
+def build_prompt(question: str, matched_chunks: List[Dict[str, Any]]) -> str:
+    lang = detect_language(question)
+    if matched_chunks:
+        context_parts = []
+        for item in matched_chunks:
+            meta = item["metadata"]
+            source = f"{meta.get('title', 'Unknown')} | page {meta.get('page', '?')}"
+            context_parts.append(f"[Source: {source}]\n{item['text']}")
+        context = "\n\n".join(context_parts)
+        if lang == "arabic":
+            return f.strip()
+        return f.strip()
+    if lang == "arabic":
+        return f.strip()
+    return f.strip()
+def answer_question(client_id: str, question: str):
+    question = normalize_text(question)
+    if not question:
+        raise ValueError("Question cannot be empty.")
+    matched_chunks = search_relevant_chunks(client_id, question)
+    prompt = build_prompt(question, matched_chunks)
+    answer = ollama_generate(prompt)
+    return {
+        "question": question,
+        "used_context": len(matched_chunks) > 0,
+        "matches": matched_chunks,
+        "answer": answer,
+    }
+
+--- PATH:tests.py ---
+from django.test import TestCase
+
+--- PATH:views.py ---
+from django.shortcuts import get_object_or_404
+from rest_framework import status
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from .models import Document
+from .serializers import (
+    AskQuestionSerializer,
+    DocumentSerializer,
+    DocumentUploadSerializer,
+)
+from .services import answer_question, index_document
+class UploadPDFView(APIView):
+    parser_classes = [MultiPartParser, FormParser]
+    def post(self, request):
+        serializer = DocumentUploadSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        document = serializer.save(
+            status="uploaded",
+            chunk_count=0,
+            error_message="",
+        )
+        return Response(
+            {
+                "message": "PDF uploaded successfully. Document is not indexed yet.",
+                "document": DocumentSerializer(document).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+class IndexDocumentView(APIView):
+    def post(self, request, document_id):
+        document = get_object_or_404(Document, id=document_id)
+        client_id = request.data.get("client_id")
+        if client_id and document.client_id != client_id:
+            return Response(
+                {"message": "Document not found for this client."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if document.status == "processing":
+            return Response(
+                {
+                    "message": "Document is already being processed.",
+                    "document": DocumentSerializer(document).data,
+                },
+                status=status.HTTP_200_OK,
+            )
+        try:
+            index_document(document)
+        except Exception as exc:
+            document.refresh_from_db()
+            return Response(
+                {
+                    "message": "Indexing failed",
+                    "error": str(exc),
+                    "document": DocumentSerializer(document).data,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        document.refresh_from_db()
+        return Response(
+            {
+                "message": "Document indexed successfully",
+                "document": DocumentSerializer(document).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+class AskQuestionView(APIView):
+    def post(self, request):
+        serializer = AskQuestionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        client_id = serializer.validated_data["client_id"]
+        question = serializer.validated_data["question"]
+        try:
+            result = answer_question(client_id=client_id, question=question)
+            return Response(result, status=status.HTTP_200_OK)
+        except Exception as exc:
+            return Response(
+                {
+                    "message": "Question answering failed",
+                    "error": str(exc),
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+class DocumentListView(APIView):
+    def get(self, request):
+        client_id = request.query_params.get("client_id")
+        queryset = Document.objects.all().order_by("-created_at")
+        if client_id:
+            queryset = queryset.filter(client_id=client_id)
+        data = DocumentSerializer(queryset, many=True).data
+        return Response(data)
+
+--- PATH:models.py ---
+from django.db import models
+class Document(models.Model):
+    STATUS_CHOICES = [
+        ("uploaded", "Uploaded"),
+        ("processing", "Processing"),
+        ("ready", "Ready"),
+        ("failed", "Failed"),
+    ]
+    client_id = models.CharField(max_length=100, db_index=True)
+    title = models.CharField(max_length=255)
+    file = models.FileField(upload_to="pdfs/")
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="uploaded")
+    chunk_count = models.PositiveIntegerField(default=0)
+    error_message = models.TextField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    def __str__(self):
+        return f"{self.client_id} - {self.title}"
+
+--- PATH:serializers.py ---
+from rest_framework import serializers
+from .models import Document
+class DocumentUploadSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Document
+        fields = [
+            "id",
+            "client_id",
+            "title",
+            "file",
+            "status",
+            "chunk_count",
+            "error_message",
+            "created_at",
+        ]
+        read_only_fields = [
+            "id",
+            "status",
+            "chunk_count",
+            "error_message",
+            "created_at",
+        ]
+    def validate_file(self, value):
+        if not value.name.lower().endswith(".pdf"):
+            raise serializers.ValidationError("Only PDF files are allowed.")
+        return value
+class AskQuestionSerializer(serializers.Serializer):
+    client_id = serializers.CharField(max_length=100)
+    question = serializers.CharField()
+class DocumentSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Document
+        fields = [
+            "id",
+            "client_id",
+            "title",
+            "file",
+            "status",
+            "chunk_count",
+            "error_message",
+            "created_at",
+        ]
+
+--- PATH:urls.py ---
+from django.urls import path
+from .views import AskQuestionView, DocumentListView, IndexDocumentView, UploadPDFView
+urlpatterns = [
+    path("upload-pdf/", UploadPDFView.as_view(), name="upload-pdf"),
+    path("documents/<int:document_id>/index/", IndexDocumentView.as_view(), name="index-document"),
+    path("ask/", AskQuestionView.as_view(), name="ask-question"),
+    path("documents/", DocumentListView.as_view(), name="documents-list"),
+]
+
+--- PATH:migrations\0002_alter_document_status.py ---
+from django.db import migrations, models
+class Migration(migrations.Migration):
+    dependencies = [
+        ('ragapp', '0001_initial'),
+    ]
+    operations = [
+        migrations.AlterField(
+            model_name='document',
+            name='status',
+            field=models.CharField(choices=[('uploaded', 'Uploaded'), ('processing', 'Processing'), ('ready', 'Ready'), ('failed', 'Failed')], default='uploaded', max_length=20),
+        ),
+    ]
+
+--- PATH:migrations\0001_initial.py ---
+from django.db import migrations, models
+class Migration(migrations.Migration):
+    initial = True
+    dependencies = [
+    ]
+    operations = [
+        migrations.CreateModel(
+            name='Document',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('client_id', models.CharField(db_index=True, max_length=100)),
+                ('title', models.CharField(max_length=255)),
+                ('file', models.FileField(upload_to='pdfs/')),
+                ('status', models.CharField(choices=[('processing', 'Processing'), ('ready', 'Ready'), ('failed', 'Failed')], default='processing', max_length=20)),
+                ('chunk_count', models.PositiveIntegerField(default=0)),
+                ('error_message', models.TextField(blank=True, null=True)),
+                ('created_at', models.DateTimeField(auto_now_add=True)),
+            ],
+        ),
+    ]
